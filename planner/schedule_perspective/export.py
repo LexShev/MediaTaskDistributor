@@ -1,15 +1,21 @@
-"""Экспорт перспективной сетки в Excel (один лист «Сетка»).
+"""Экспорт перспективной сетки.
 
-Формат ячейки: первая строка — `kinopoisk_id` цифрой, вторая — название
-(для серии добавляется «Сезон N, Серия M»). Нет в базе — красный шрифт,
-повтор — светло-серая заливка.
+Два формата:
+
+- Excel (лист «Сетка») — для чтения человеком. В ячейке `kinopoisk_id` и
+  название; нет в базе — красный шрифт, повтор — светло-серая заливка.
+- XML для «Импорта плейлистов из Excel» Oplan (`ImportSetting="xml"`).
+  Одна строка `<row>` на слот; `PROGRAM_ID` связывает слот с материалом
+  Oplan3, пустой `PROGRAM_ID` — строка-заглушка без материала (красная).
 
 Данные берутся на сервере из БД Planner/Oplan3 (`repositories.fetch_window`),
 браузер только запрашивает файл.
 """
 
+from collections import namedtuple
 from datetime import date, timedelta
 from io import BytesIO
+from xml.etree import ElementTree as ET
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -18,6 +24,13 @@ from openpyxl.utils import get_column_letter
 from schedule_perspective import constants
 
 _WEEKDAYS = ('Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс')
+
+# Цвет строки без материала в Oplan: ARGB 0xFFFF0000 в signed int
+# (SQL Server int не вмещает 4294901760, поэтому -65536).
+_OPLAN_MISSING_COLOR = -65536
+
+OplanXmlExport = namedtuple('OplanXmlExport', 'content stats')
+OplanXlsxExport = namedtuple('OplanXlsxExport', 'content stats')
 
 _MISSING_FONT = Font(color='CC0000')                    # красный — нет в базе
 _REPEAT_FILL = PatternFill('solid', fgColor='EDEDED')   # светло-серый — повтор
@@ -127,3 +140,133 @@ def build_schedule_workbook(channel, start, days, slots):
     stream = BytesIO()
     wb.save(stream)
     return stream.getvalue()
+
+
+# --- XML для импорта в Oplan -------------------------------------------------
+
+def group_by_day(slots, day_dates):
+    """{день: [слоты по возрастанию position]}."""
+    by_day = {day: [] for day in day_dates}
+    for slot in slots:
+        try:
+            day = date.fromisoformat(slot['day_date'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if day in by_day:
+            by_day[day].append(slot)
+    for day_slots in by_day.values():
+        day_slots.sort(key=lambda item: item['position'])
+    return by_day
+
+
+def _oplan_duration(slot):
+    """Кадры для слота: снапшот Planner, затем duration из Oplan3."""
+    for value in (slot.get('duration_frames'), slot.get('oplan_duration')):
+        try:
+            frames = int(value)
+        except (TypeError, ValueError):
+            continue
+        if frames > 0:
+            return frames
+    return 0
+
+
+def build_oplan_import_xml(channel, start, days, slots):
+    """Собирает XML для ручного импорта в Oplan.
+
+    Возвращает `OplanXmlExport(content: bytes, stats: dict)`. Время внутри
+    каждого календарного дня считается от 0 накопительно по длительностям:
+    перспективная сетка хранит только порядок, а не время эфира.
+    """
+    end = start + timedelta(days=days - 1)
+    day_dates = [start + timedelta(days=i) for i in range(days)]
+    by_day = group_by_day(slots, day_dates)
+
+    root = ET.Element('rows')
+    channel_name = constants.CHANNELS.get(channel, str(channel))
+    root.append(ET.Comment(
+        f' Planner: {channel_name}, {start:%d.%m.%Y}-{end:%d.%m.%Y} '))
+
+    stats = {'days': len(day_dates), 'rows': 0,
+             'missing_material': 0, 'zero_duration': 0}
+
+    for day in day_dates:
+        start_frames = 0
+        for slot in by_day[day]:
+            duration = _oplan_duration(slot)
+            if duration == 0:
+                stats['zero_duration'] += 1
+
+            program_id = slot.get('oplan_program_id')
+            row = ET.SubElement(root, 'row')
+            ET.SubElement(row, 'DATE').text = f'{day:%d/%m/%Y}'
+            ET.SubElement(row, 'START').text = str(start_frames)
+            ET.SubElement(row, 'PROGRAM_ID').text = (
+                str(program_id) if program_id else '')
+            ET.SubElement(row, 'DURATION').text = str(duration)
+            ET.SubElement(row, 'TITLE').text = _label(slot)
+            if not program_id:
+                # Строка без материала: Oplan создаст slot с program_id = NULL,
+                # COLOR красит её в красный, как в Excel-экспорте.
+                ET.SubElement(row, 'COLOR').text = str(_OPLAN_MISSING_COLOR)
+                stats['missing_material'] += 1
+
+            start_frames += duration
+            stats['rows'] += 1
+
+    ET.indent(root, space='  ')
+    body = ET.tostring(root, encoding='utf-8')
+    content = b'<?xml version="1.0" encoding="utf-8"?>\n' + body
+    return OplanXmlExport(content=content, stats=stats)
+
+
+# --- XLSX для импорта в Oplan ------------------------------------------------
+
+_OPLAN_HEADERS = ('DATE', 'START', 'PROGRAM_ID', 'DURATION', 'TITLE')
+_OPLAN_COLUMN_WIDTHS = (14, 12, 14, 14, 50)
+
+
+def build_oplan_import_xlsx(channel, day, slots):
+    """XLSX-плейлист одного календарного дня для импорта в Oplan.
+
+    Oplan-импорт «плейлистов» применяет один файл к выбранному дню, поэтому
+    файлы формируются по дням. `START` — кадры от 00:00, накопительно.
+    """
+    wb = Workbook()
+    ws = wb.active
+    ws.title = day.strftime('%d.%m.%Y')
+
+    for col, header in enumerate(_OPLAN_HEADERS, start=1):
+        cell = ws.cell(row=1, column=col, value=header)
+        cell.font = _HEADER_FONT
+        cell.fill = _HEADER_FILL
+        cell.alignment = Alignment(horizontal='center', vertical='center')
+
+    stats = {'rows': 0, 'missing_material': 0, 'zero_duration': 0}
+    start_frames = 0
+    row_num = 2
+    for slot in sorted(slots, key=lambda item: item['position']):
+        duration = _oplan_duration(slot)
+        if duration == 0:
+            stats['zero_duration'] += 1
+        program_id = slot.get('oplan_program_id')
+
+        ws.cell(row=row_num, column=1, value=f'{day:%d/%m/%Y}')
+        ws.cell(row=row_num, column=2, value=start_frames)
+        ws.cell(row=row_num, column=3, value=program_id or None)
+        ws.cell(row=row_num, column=4, value=duration)
+        ws.cell(row=row_num, column=5, value=_label(slot))
+
+        if not program_id:
+            stats['missing_material'] += 1
+        start_frames += duration
+        stats['rows'] += 1
+        row_num += 1
+
+    for idx, width in enumerate(_OPLAN_COLUMN_WIDTHS, start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = width
+    ws.freeze_panes = 'A2'
+
+    stream = BytesIO()
+    wb.save(stream)
+    return OplanXlsxExport(content=stream.getvalue(), stats=stats)

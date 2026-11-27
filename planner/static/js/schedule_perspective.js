@@ -26,6 +26,7 @@
     fps: 25,
     defaultFrames: 90 * 60 * 25,
     targetHours: 8,
+    publishTarget: root.dataset.publishTarget || '',
     current: null,
     pending: null, // {day, position}
     selectedCard: null,
@@ -42,6 +43,7 @@
     reopen: document.getElementById('sp-reopen'),
     export: document.getElementById('sp-export'),
     targetHours: document.getElementById('sp-target-hours'),
+    publishTarget: document.getElementById('sp-publish-target'),
     daysBox: document.getElementById('sp-days'),
     searchInput: document.getElementById('sp-search-input'),
     searchPanel: document.getElementById('sp-search-panel'),
@@ -137,7 +139,9 @@
 
   const STATUS_LABEL = {
     draft: 'Черновик',
-    chief_approved: 'Утв. главным',
+    chief_approved: 'Готово',
+    published: 'Опубликовано',
+    publish_error: 'Ошибка публикации',
     final_approved: 'Финал',
   };
 
@@ -153,7 +157,13 @@
       state.fps = data.fps || 25;
       state.defaultFrames = data.default_duration_frames || state.defaultFrames;
       state.targetHours = data.target_hours || 8;
+      state.publishTarget = data.publish_schedule_id || '';
       els.targetHours.textContent = `${state.targetHours}:00:00`;
+      if (els.publishTarget) {
+        els.publishTarget.textContent = state.publishTarget
+          ? `Перспектива #${state.publishTarget}`
+          : '—';
+      }
       render();
     });
   }
@@ -180,17 +190,23 @@
     // Правка разрешена только в черновике (и только senior_editor).
     const editable = state.canEdit && day.status === 'draft';
     const counter = dayCounter(day.total_frames, state.targetHours);
+    const statusTitle = day.publish_error
+      ? ` title="${escapeHtml(day.publish_error)}"`
+      : '';
     const header = document.createElement('div');
     header.className = 'sp-day-header';
     header.innerHTML = `
       <div class="d-flex justify-content-between align-items-center">
         <span class="sp-day-date">${humanDate(day.date)}</span>
-        <span class="sp-status sp-status-${day.status}">${STATUS_LABEL[day.status] || day.status}</span>
+        <span class="sp-status sp-status-${day.status}"${statusTitle}>${STATUS_LABEL[day.status] || day.status}</span>
       </div>
       <div class="sp-day-meta d-flex justify-content-between">
         <span>${framesToTime(day.total_frames)}</span>
         <span class="sp-day-counter ${counter.cls}">${counter.text}</span>
-      </div>`;
+      </div>
+      ${day.publish_error
+        ? `<div class="sp-publish-error" title="${escapeHtml(day.publish_error)}">${escapeHtml(day.publish_error)}</div>`
+        : ''}`;
     col.appendChild(header);
 
     const slots = document.createElement('div');
@@ -607,19 +623,36 @@
 
   function approvePeriod() {
     const dates = state.current.day_list.map((d) => d.date);
-    apiPost(URLs.dayStatus, { channel: state.channel, dates }).then((res) => {
-      if (res.status !== 'success') { alert(res.message || 'Ошибка'); return; }
-      // Список скачивания формируется утверждением дня.
-      let pending = 0;
-      Promise.all(dates.map((day) =>
-        apiPost(URLs.downloads, { channel: state.channel, day }).then((r) => {
-          pending += (r.items || []).length;
-          return r;
-        }))).then(() => {
-        alert(`Утверждено дней: ${dates.length}. Позиций в списке скачивания: ${pending}.`);
+    const button = els.approve;
+    const original = button ? button.textContent : '';
+    if (button) {
+      button.disabled = true;
+      button.textContent = 'Публикация…';
+    }
+    apiPost(URLs.dayStatus, { channel: state.channel, dates })
+      .then((res) => {
+        if (res.status !== 'success') {
+          alert(res.message || 'Ошибка публикации');
+          return null;
+        }
+        // Список скачивания формируется утверждением дня.
+        let pending = 0;
+        return Promise.all(dates.map((day) =>
+          apiPost(URLs.downloads, { channel: state.channel, day }).then((r) => {
+            pending += (r.items || []).length;
+            return r;
+          }))).then(() => {
+          alert(`${res.message}. Позиций в списке скачивания: ${pending}.`);
+          return res;
+        });
+      })
+      .finally(() => {
+        if (button) {
+          button.disabled = false;
+          button.textContent = original;
+        }
         loadWindow();
       });
-    });
   }
 
   function bindToolbar() {
@@ -644,7 +677,14 @@
       });
     }
     if (els.approve) els.approve.addEventListener('click', approvePeriod);
-    if (els.finalize) els.finalize.addEventListener('click', () => changeStatus('finalize'));
+    if (els.finalize) {
+      els.finalize.addEventListener('click', () => {
+        askConfirm(
+          'Подтвердить финал? Убедитесь, что сетка уже скопирована в основную Oplan.',
+          () => changeStatus('finalize'),
+        );
+      });
+    }
     if (els.reopen) els.reopen.addEventListener('click', () => changeStatus('reopen'));
 
     els.searchInput.addEventListener('focus', openPanel);

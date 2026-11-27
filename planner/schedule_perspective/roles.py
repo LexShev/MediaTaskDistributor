@@ -13,6 +13,7 @@ ROLE_EDITOR = 'editors'
 ROLE_ADMIN = 'admin'
 
 EDIT_ROLES = {ROLE_ADMIN, ROLE_SENIOR, ROLE_CHIEF}
+FINAL_ROLES = {ROLE_ADMIN, ROLE_CHIEF}
 
 
 def get_roles(user):
@@ -31,3 +32,7 @@ def can_edit(user):
 
 def can_approve(user):
     return bool(get_roles(user) & EDIT_ROLES)
+
+
+def can_finalize(user):
+    return bool(get_roles(user) & FINAL_ROLES)

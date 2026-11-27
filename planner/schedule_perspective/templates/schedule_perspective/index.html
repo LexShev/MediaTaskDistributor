@@ -3,7 +3,7 @@
 
 {% block body %}
 
-<link rel="stylesheet" type="text/css" href="{% static 'css/schedule_perspective.css' %}?v=13">
+<link rel="stylesheet" type="text/css" href="{% static 'css/schedule_perspective.css' %}?v=14">
 <script type="text/javascript" src="{% static 'SortableJS/Sortable.min.js' %}"></script>
 
 <div id="schedule-perspective"
@@ -20,6 +20,7 @@
      data-day-status-url="{% url 'schedule_perspective_day_status' 'approve' %}"
      data-can-edit="{{ can_edit|yesno:'1,0' }}"
      data-default-channel="{{ default_channel }}"
+     data-publish-target="{{ publish_target|default:'' }}"
      data-default-start="{{ default_start }}"
      data-default-days="{{ default_days }}">
 
@@ -104,11 +105,17 @@
     <div class="sp-target">
       <span class="text-muted">Цель:</span>
       <span id="sp-target-hours">—</span>
+      <span class="text-muted ms-2">Oplan:</span>
+      <span id="sp-publish-target">{% if publish_target %}Перспектива #{{ publish_target }}{% else %}—{% endif %}</span>
     </div>
 
     <div class="d-flex gap-2">
-      <button class="btn btn-sm btn-outline-success" id="sp-approve" {% if not can_edit %}disabled{% endif %}>Утвердить период</button>
-      <button class="btn btn-sm btn-outline-warning" id="sp-finalize" {% if not can_edit %}disabled{% endif %}>Финализировать</button>
+      <button class="btn btn-sm btn-outline-success" id="sp-approve"
+              {% if not can_edit %}disabled{% endif %}
+              title="Готово: записать дни в перспективную сетку Oplan">Готово</button>
+      <button class="btn btn-sm btn-outline-warning" id="sp-finalize"
+              {% if not can_finalize %}disabled{% endif %}
+              title="Финал: подтвердить, что сетка скопирована в основную Oplan">Финал</button>
       <button class="btn btn-sm btn-outline-danger" id="sp-reopen" {% if not can_edit %}disabled{% endif %}>Переоткрыть</button>
       <button class="btn btn-outline-success sp-export-btn" id="sp-export" title="Экспорт в Excel">
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
@@ -147,6 +154,6 @@
 <!-- Popover-тултип (singleton) -->
 <div id="sp-popover" class="sp-popover d-none"></div>
 
-<script type="text/javascript" src="{% static 'js/schedule_perspective.js' %}?v=14"></script>
+<script type="text/javascript" src="{% static 'js/schedule_perspective.js' %}?v=15"></script>
 
 {% endblock %}

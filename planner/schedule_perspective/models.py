@@ -78,6 +78,8 @@ class PerspectiveDay(models.Model):
     status = models.CharField(max_length=20, default='draft')
     approved_by = models.IntegerField(null=True, blank=True)
     approved_at = models.DateTimeField(null=True, blank=True)
+    published_at = models.DateTimeField(null=True, blank=True)
+    publish_error = models.TextField(null=True, blank=True)
     final_by = models.IntegerField(null=True, blank=True)
     final_at = models.DateTimeField(null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)

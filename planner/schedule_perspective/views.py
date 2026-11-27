@@ -61,6 +61,9 @@ def schedule_perspective(request):
         'default_days': _get_days(request),
         'allowed_days': constants.ALLOWED_WINDOW_DAYS,
         'can_edit': roles.can_edit(request.user),
+        'can_finalize': roles.can_finalize(request.user),
+        'publish_target': constants.PUBLISH_CHANNELS.get(
+            _get_channel(request), {}).get('publish_schedule_id'),
         'permissions': ask_db_permissions(request.user.id),
         'tabs': get_main_settings().get_header_panels(
             request.user.groups.first().id if request.user.groups.exists() else None),
@@ -106,15 +109,22 @@ def api_window(request):
         day_slots = slots_by_day.get(key, [])
         total_frames = sum(s['duration_frames'] or constants.DEFAULT_DURATION_FRAMES
                            for s in day_slots)
-        status = day_status.get(day, {}).get('status', constants.STATUS_DRAFT)
+        info = day_status.get(day, {})
+        status = info.get('status', constants.STATUS_DRAFT)
         day_list.append({
             'date': key,
             'status': status,
+            'publish_error': info.get('publish_error'),
+            'published_at': (
+                info['published_at'].isoformat()
+                if info.get('published_at') else None
+            ),
             'slots': day_slots,
             'total_frames': total_frames,
             'total_hours': round(total_frames / constants.FPS / 3600, 2),
         })
 
+    publish = constants.PUBLISH_CHANNELS.get(channel, {})
     return JsonResponse({
         'status': 'success',
         'channel': channel,
@@ -122,6 +132,8 @@ def api_window(request):
         'start': start.isoformat(),
         'days': days,
         'target_hours': constants.DAY_TARGET_HOURS.get(channel, 8),
+        'publish_schedule_id': publish.get('publish_schedule_id'),
+        'publish_schedule_name': 'Перспектива',
         'can_edit': roles.can_edit(request.user),
         'fps': constants.FPS,
         'default_duration_frames': constants.DEFAULT_DURATION_FRAMES,
@@ -373,6 +385,11 @@ def api_day_status(request, action):
         dates = _dates(payload)
     except (KeyError, TypeError, ValueError):
         return JsonResponse({'status': 'error', 'message': 'Некорректные параметры'}, status=400)
+    if action == 'finalize' and not roles.can_finalize(request.user):
+        return JsonResponse(
+            {'status': 'error', 'message': 'Финал доступен только главному редактору'},
+            status=403,
+        )
     handlers = {
         'approve': statuses.approve,
         'finalize': statuses.finalize,

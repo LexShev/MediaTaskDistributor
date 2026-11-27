@@ -68,13 +68,15 @@ def fetch_days(schedule_id, start, end):
             'status': day.status,
             'approved_by': day.approved_by,
             'approved_at': day.approved_at,
+            'published_at': day.published_at,
+            'publish_error': day.publish_error,
             'final_by': day.final_by,
             'final_at': day.final_at,
         }
     return result
 
 
-def set_status(schedule_id, dates, status, user_id):
+def set_status(schedule_id, dates, status, user_id, publish_error=None):
     """Переводит перечисленные дни в новый статус (одной транзакцией).
 
     Дни без строки (пустые, без слотов) создаются — иначе статус не
@@ -83,9 +85,17 @@ def set_status(schedule_id, dates, status, user_id):
     now = timezone.now()
     values = {'status': status, 'updated_at': now}
     if status == constants.STATUS_CHIEF_APPROVED:
-        values.update(approved_by=user_id, approved_at=now)
+        values.update(approved_by=user_id, approved_at=now,
+                      publish_error=None)
+    elif status == constants.STATUS_PUBLISHED:
+        values.update(published_at=now, publish_error=None)
+    elif status == constants.STATUS_PUBLISH_ERROR:
+        values.update(published_at=None, publish_error=publish_error)
     elif status == constants.STATUS_FINAL_APPROVED:
-        values.update(final_by=user_id, final_at=now)
+        values.update(final_by=user_id, final_at=now,
+                      publish_error=None)
+    elif status == constants.STATUS_DRAFT:
+        values.update(publish_error=None)
     fields = list(values.keys())
     updated = 0
     with transaction.atomic():
@@ -208,6 +218,7 @@ SELECT
     S.id, S.schedule_id, S.day_date, S.position,
     S.oplan_program_id, S.no_material_id, S.duration_frames,
     Op.program_kind AS op_kind, Op.episode_num AS op_episode, Op.name AS op_name,
+    Op.duration AS op_duration,
     OpParent.name AS op_parent_name,
     FMI.has_file AS op_has_file, FMI.kinopoisk_id AS op_kp_id,
     NM.kind AS nm_kind, NM.kinopoisk_id AS nm_kp_id,
@@ -233,7 +244,7 @@ def fetch_window(schedule_id, start, end):
     columns = (
         'id', 'schedule_id', 'day_date', 'position',
         'oplan_program_id', 'no_material_id', 'duration_frames',
-        'op_kind', 'op_episode', 'op_name', 'op_parent_name',
+        'op_kind', 'op_episode', 'op_name', 'op_duration', 'op_parent_name',
         'op_has_file', 'op_kp_id',
         'nm_kind', 'nm_kp_id', 'nm_season', 'nm_episode', 'nm_title',
     )
@@ -266,6 +277,7 @@ def fetch_window(schedule_id, start, end):
             'season_num': season_num,
             'episode_num': episode_num,
             'duration_frames': item['duration_frames'],
+            'oplan_duration': item['op_duration'],
             'in_base': in_base,
             'kinopoisk_id': kp_id,
         })
