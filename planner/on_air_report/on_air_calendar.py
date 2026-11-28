@@ -47,6 +47,8 @@ def update_info(current_date, schedule_id):
             ON Progs.[program_id] = SchedProg.[program_id]
         JOIN [oplan3].[dbo].[schedule_day] AS SchedDay
             ON SchedProg.[schedule_day_id] = SchedDay.[schedule_day_id]
+        JOIN [oplan3].[dbo].[schedule] AS Sched
+            ON SchedDay.[schedule_id] = Sched.[schedule_id]
         LEFT JOIN [planner].[dbo].[task_list] AS Task
             ON Progs.[program_id] = Task.[program_id]
         OUTER APPLY (
@@ -62,6 +64,7 @@ def update_info(current_date, schedule_id):
         AND Progs.[DeletedIncludeParent] = 0
         AND Progs.[program_type_id] IN (4, 5, 6, 7, 8, 10, 11, 12, 16, 19, 20)
         AND SchedProg.[Deleted] = 0
+        AND Sched.[UseForBroadcasting] = 1
         {sched_sort(schedule_id)}
         '''
         , (current_date,))
