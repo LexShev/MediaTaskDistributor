@@ -6,6 +6,7 @@
 
   const URLs = {
     window: root.dataset.windowUrl,
+    main: root.dataset.mainUrl,
     search: root.dataset.searchUrl,
     structure: root.dataset.structureUrl,
     filmInfo: root.dataset.filmInfoUrl,
@@ -23,6 +24,8 @@
     start: root.dataset.defaultStart,
     days: parseInt(root.dataset.defaultDays, 10) || 7,
     canEdit: root.dataset.canEdit === '1',
+    canReady: root.dataset.canReady === '1',
+    canFinalize: root.dataset.canFinalize === '1',
     fps: 25,
     defaultFrames: 90 * 60 * 25,
     targetHours: 8,
@@ -30,6 +33,8 @@
     current: null,
     pending: null, // {day, position}
     selectedCard: null,
+    daySources: {}, // date -> 'planner' | 'main'
+    mainDays: {},   // date -> { slots, total_frames, ... }
   };
 
   const els = {
@@ -38,9 +43,6 @@
     days: document.getElementById('sp-days-select'),
     prev: document.getElementById('sp-prev'),
     next: document.getElementById('sp-next'),
-    approve: document.getElementById('sp-approve'),
-    finalize: document.getElementById('sp-finalize'),
-    reopen: document.getElementById('sp-reopen'),
     export: document.getElementById('sp-export'),
     targetHours: document.getElementById('sp-target-hours'),
     publishTarget: document.getElementById('sp-publish-target'),
@@ -80,17 +82,30 @@
 
   let confirmModal = null;
   let confirmCallback = null;
+  let confirmCancel = null;
+  let confirmAccepted = false;
 
-  function askConfirm(text, callback) {
+  function askConfirm(text, callback, onCancel) {
     document.getElementById('sp-confirm-text').textContent = text;
     confirmCallback = callback;
+    confirmCancel = onCancel || null;
+    confirmAccepted = false;
     if (!confirmModal) {
-      confirmModal = new bootstrap.Modal(document.getElementById('sp-confirm-modal'));
+      const modalEl = document.getElementById('sp-confirm-modal');
+      confirmModal = new bootstrap.Modal(modalEl);
       document.getElementById('sp-confirm-ok').addEventListener('click', () => {
         const cb = confirmCallback;
         confirmCallback = null;
+        confirmCancel = null;
+        confirmAccepted = true;
         confirmModal.hide();
         if (cb) cb();
+      });
+      modalEl.addEventListener('hidden.bs.modal', () => {
+        confirmCallback = null;
+        const cancel = confirmCancel;
+        confirmCancel = null;
+        if (!confirmAccepted && cancel) cancel();
       });
     }
     confirmModal.show();
@@ -139,7 +154,6 @@
 
   const STATUS_LABEL = {
     draft: 'Черновик',
-    chief_approved: 'Готово',
     published: 'Опубликовано',
     publish_error: 'Ошибка публикации',
     final_approved: 'Финал',
@@ -149,11 +163,15 @@
 
   function loadWindow() {
     hideTooltip();
+    state.daySources = {};
+    state.mainDays = {};
     const url = `${URLs.window}?channel=${state.channel}&start=${state.start}&days=${state.days}`;
     apiGet(url).then((data) => {
       if (data.status !== 'success') { console.error(data); return; }
       state.current = data;
       state.canEdit = data.can_edit;
+      state.canReady = data.can_ready;
+      state.canFinalize = data.can_finalize;
       state.fps = data.fps || 25;
       state.defaultFrames = data.default_duration_frames || state.defaultFrames;
       state.targetHours = data.target_hours || 8;
@@ -182,31 +200,242 @@
     root.style.height = Math.max(320, window.innerHeight - top) + 'px';
   }
 
+  // --- Per-day publish controls ---------------------------------------------
+
+  let publishQueue = Promise.resolve();
+
+  function enqueue(task) {
+    publishQueue = publishQueue
+      .then(task)
+      .catch((error) => console.error('schedule perspective publish:', error))
+      .then(() => loadWindow());
+    return publishQueue;
+  }
+
+  function readyChecked(status) {
+    return status === 'published'
+      || status === 'final_approved';
+  }
+
+  async function switchSource(day, source) {
+    if (source === 'planner') {
+      state.daySources[day.date] = 'planner';
+      delete state.mainDays[day.date];
+      render();
+      return;
+    }
+    try {
+      const data = await apiGet(
+        `${URLs.main}?channel=${state.channel}&day=${day.date}`,
+      );
+      if (data.status !== 'success') {
+        alert(data.message || 'Не удалось прочитать основную сетку');
+        return;
+      }
+      state.mainDays[day.date] = data;
+      state.daySources[day.date] = 'main';
+      day.main_checked_at = new Date().toISOString();
+      render();
+    } catch (error) {
+      console.error('schedule perspective main:', error);
+      alert('Oplan временно недоступен');
+    }
+  }
+
+  function buildDayControls(day) {
+    if (!state.canReady && !state.canFinalize) return null;
+
+    const source = state.daySources[day.date] || 'planner';
+    const box = document.createElement('span');
+    box.className = 'sp-day-controls';
+
+    // В режиме просмотра main меняем только финал; «Готово» относится
+    // к версии Планера и в main-режиме не показывается.
+    if (state.canReady && source === 'planner') {
+      const id = `sp-ready-${day.date}`;
+      const checked = readyChecked(day.status);
+      const failed = day.status === 'publish_error';
+      const labelClass = checked
+        ? 'btn btn-sm btn-success'
+        : (failed ? 'btn btn-sm btn-danger' : 'btn btn-sm btn-outline-danger');
+
+      box.insertAdjacentHTML('beforeend', `
+        <input type="checkbox" class="btn-check sp-day-ready"
+               id="${id}" autocomplete="off"
+               ${checked ? 'checked' : ''}>
+        <label class="${labelClass}" for="${id}"
+               title="${failed
+                 ? escapeHtml(day.publish_error || 'Ошибка публикации')
+                 : (checked ? 'Готово: опубликовано в Oplan' : 'Готово: опубликовать день')}">
+          ${failed ? '!' : '✓'}
+        </label>`);
+
+      const input = box.querySelector(`#${CSS.escape(id)}`);
+      input.addEventListener('change', () => {
+        if (input.checked) {
+          input.disabled = true;
+          enqueue(() => publishDay(day));
+        } else {
+          askConfirm('Вернуть день в черновик?', () => {
+            input.disabled = true;
+            enqueue(() => reopenDay(day));
+          }, () => { input.checked = true; });
+        }
+      });
+    }
+
+    if (state.canFinalize) {
+      const id = `sp-final-${day.date}`;
+      const checked = day.status === 'final_approved';
+      const enabled = checked
+        || (day.status === 'published' && Boolean(day.main_checked_at));
+      const labelClass = checked
+        ? 'btn btn-sm btn-success'
+        : 'btn btn-sm btn-outline-secondary';
+      const finalTitle = checked
+        ? 'Финал подтверждён'
+        : (day.main_checked_at
+          ? 'Финал: подтвердить после сравнения с основной Oplan'
+          : 'Сначала откройте версию основной Oplan (О)');
+
+      box.insertAdjacentHTML('beforeend', `
+        <input type="checkbox" class="btn-check sp-day-final"
+               id="${id}" autocomplete="off"
+               ${checked ? 'checked' : ''}
+               ${enabled ? '' : 'disabled'}>
+        <label class="${labelClass}" for="${id}" title="${finalTitle}">
+          🔒
+        </label>`);
+
+      const input = box.querySelector(`#${CSS.escape(id)}`);
+      input.addEventListener('change', () => {
+        if (input.checked) {
+          askConfirm(
+            'Подтвердить финал? Убедитесь, что сетка уже скопирована в основную Oplan.',
+            () => {
+              input.disabled = true;
+              enqueue(() => finalizeDay(day));
+            },
+            () => { input.checked = false; },
+          );
+        } else {
+          askConfirm(
+            'Снять финал и вернуть день в черновик?',
+            () => {
+              input.disabled = true;
+              enqueue(() => reopenDay(day));
+            },
+            () => { input.checked = true; },
+          );
+        }
+      });
+    }
+
+    if (state.canFinalize) {
+      const plannerId = `sp-src-plan-${day.date}`;
+      const mainId = `sp-src-main-${day.date}`;
+      box.insertAdjacentHTML('beforeend', `
+        <span class="btn-group btn-group-sm sp-source-switch" role="group"
+              title="Версия для просмотра">
+          <input type="radio" class="btn-check" name="sp-source-${day.date}"
+                 id="${plannerId}" autocomplete="off"
+                 ${source === 'planner' ? 'checked' : ''}>
+          <label class="btn btn-outline-secondary" for="${plannerId}"
+                 title="Версия Планера">П</label>
+          <input type="radio" class="btn-check" name="sp-source-${day.date}"
+                 id="${mainId}" autocomplete="off"
+                 ${source === 'main' ? 'checked' : ''}>
+          <label class="btn btn-outline-secondary" for="${mainId}"
+                 title="Основная сетка Oplan (read-only)">О</label>
+        </span>`);
+      box.querySelector(`#${CSS.escape(plannerId)}`).addEventListener(
+        'change', () => switchSource(day, 'planner'),
+      );
+      box.querySelector(`#${CSS.escape(mainId)}`).addEventListener(
+        'change', () => switchSource(day, 'main'),
+      );
+    }
+
+    return box;
+  }
+
+  async function publishDay(day) {
+    const response = await apiPost(dayStatusUrl('approve'), {
+      channel: state.channel,
+      dates: [day.date],
+    });
+    if (response.status !== 'success') {
+      alert(response.message || 'Не удалось опубликовать день');
+      return;
+    }
+    try {
+      await apiPost(URLs.downloads, { channel: state.channel, day: day.date });
+    } catch (error) {
+      console.error('schedule perspective downloads:', error);
+    }
+  }
+
+  async function finalizeDay(day) {
+    const response = await apiPost(dayStatusUrl('finalize'), {
+      channel: state.channel,
+      dates: [day.date],
+    });
+    if (response.status !== 'success') {
+      alert(response.message || 'Не удалось поставить финал');
+    }
+  }
+
+  async function reopenDay(day) {
+    const response = await apiPost(dayStatusUrl('reopen'), {
+      channel: state.channel,
+      dates: [day.date],
+    });
+    if (response.status !== 'success') {
+      alert(response.message || 'Не удалось переоткрыть день');
+    }
+  }
+
   function renderDay(day) {
     const col = document.createElement('div');
     col.className = 'sp-day';
     col.dataset.day = day.date;
 
-    // Правка разрешена только в черновике (и только senior_editor).
-    const editable = state.canEdit && day.status === 'draft';
-    const counter = dayCounter(day.total_frames, state.targetHours);
+    const source = state.daySources[day.date] || 'planner';
+    const main = source === 'main' ? state.mainDays[day.date] : null;
+    const daySlots = main ? main.slots : day.slots;
+    const totalFrames = main ? main.total_frames : day.total_frames;
+
+    // Правка разрешена только в черновике и только для версии Планера.
+    const editable = source === 'planner'
+      && state.canEdit && day.status === 'draft';
+    const counter = dayCounter(totalFrames, state.targetHours);
     const statusTitle = day.publish_error
       ? ` title="${escapeHtml(day.publish_error)}"`
+      : '';
+    const sourceBadge = source === 'main'
+      ? '<span class="sp-sync sp-source-main" title="Версия основной Oplan">main</span>'
       : '';
     const header = document.createElement('div');
     header.className = 'sp-day-header';
     header.innerHTML = `
       <div class="d-flex justify-content-between align-items-center">
         <span class="sp-day-date">${humanDate(day.date)}</span>
-        <span class="sp-status sp-status-${day.status}"${statusTitle}>${STATUS_LABEL[day.status] || day.status}</span>
+        <span class="sp-day-status-wrap">
+          <span class="sp-status sp-status-${day.status}"${statusTitle}>${STATUS_LABEL[day.status] || day.status}</span>
+          ${sourceBadge}
+        </span>
       </div>
       <div class="sp-day-meta d-flex justify-content-between">
-        <span>${framesToTime(day.total_frames)}</span>
+        <span>${framesToTime(totalFrames)}</span>
         <span class="sp-day-counter ${counter.cls}">${counter.text}</span>
       </div>
       ${day.publish_error
         ? `<div class="sp-publish-error" title="${escapeHtml(day.publish_error)}">${escapeHtml(day.publish_error)}</div>`
         : ''}`;
+    const controls = buildDayControls(day);
+    if (controls) {
+      header.querySelector('.sp-day-status-wrap').appendChild(controls);
+    }
     col.appendChild(header);
 
     const slots = document.createElement('div');
@@ -218,7 +447,7 @@
     // чтобы можно было бросить/добавить материал в любую из них.
     const byPosition = new Map();
     let maxPos = -1;
-    day.slots.forEach((s) => {
+    daySlots.forEach((s) => {
       byPosition.set(s.position, s);
       if (s.position > maxPos) maxPos = s.position;
     });
@@ -613,48 +842,6 @@
     return URLs.dayStatus.replace(/approve\/$/, action + '/');
   }
 
-  function changeStatus(action) {
-    const dates = state.current.day_list.map((d) => d.date);
-    apiPost(dayStatusUrl(action), { channel: state.channel, dates }).then((res) => {
-      if (res.status !== 'success') { alert(res.message || 'Ошибка'); return; }
-      loadWindow();
-    });
-  }
-
-  function approvePeriod() {
-    const dates = state.current.day_list.map((d) => d.date);
-    const button = els.approve;
-    const original = button ? button.textContent : '';
-    if (button) {
-      button.disabled = true;
-      button.textContent = 'Публикация…';
-    }
-    apiPost(URLs.dayStatus, { channel: state.channel, dates })
-      .then((res) => {
-        if (res.status !== 'success') {
-          alert(res.message || 'Ошибка публикации');
-          return null;
-        }
-        // Список скачивания формируется утверждением дня.
-        let pending = 0;
-        return Promise.all(dates.map((day) =>
-          apiPost(URLs.downloads, { channel: state.channel, day }).then((r) => {
-            pending += (r.items || []).length;
-            return r;
-          }))).then(() => {
-          alert(`${res.message}. Позиций в списке скачивания: ${pending}.`);
-          return res;
-        });
-      })
-      .finally(() => {
-        if (button) {
-          button.disabled = false;
-          button.textContent = original;
-        }
-        loadWindow();
-      });
-  }
-
   function bindToolbar() {
     els.channel.addEventListener('change', () => {
       state.channel = parseInt(els.channel.value, 10);
@@ -676,17 +863,6 @@
           `${URLs.export}?channel=${state.channel}&start=${state.start}&days=${state.days}`;
       });
     }
-    if (els.approve) els.approve.addEventListener('click', approvePeriod);
-    if (els.finalize) {
-      els.finalize.addEventListener('click', () => {
-        askConfirm(
-          'Подтвердить финал? Убедитесь, что сетка уже скопирована в основную Oplan.',
-          () => changeStatus('finalize'),
-        );
-      });
-    }
-    if (els.reopen) els.reopen.addEventListener('click', () => changeStatus('reopen'));
-
     els.searchInput.addEventListener('focus', openPanel);
     els.searchInput.addEventListener('input', onSearchInput);
     document.getElementById('sp-series-back').addEventListener('click', () => showStep('search'));

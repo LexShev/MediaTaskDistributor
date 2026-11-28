@@ -7,7 +7,9 @@ from xml.etree import ElementTree
 
 from openpyxl import load_workbook
 
-from schedule_perspective import constants, export, oplan_import, statuses
+from schedule_perspective import (
+    constants, export, oplan_import, oplan_sync, statuses,
+)
 
 
 def _slot(day, position, program_id=None, duration=None, oplan_duration=None,
@@ -348,13 +350,14 @@ class OplanDirectImportTests(unittest.TestCase):
 
 
 class OplanPublishStatusTests(unittest.TestCase):
+    @patch('schedule_perspective.statuses.repositories.clear_main_check')
     @patch('schedule_perspective.statuses._notify_status_change')
     @patch('schedule_perspective.statuses.repositories.set_status')
     @patch('schedule_perspective.statuses.repositories.day_status',
            return_value=constants.STATUS_DRAFT)
     @patch('schedule_perspective.statuses.oplan_import.run_import')
-    def test_approve_sets_ready_then_published(
-            self, run_import, day_status, set_status, notify):
+    def test_approve_publishes_day(
+            self, run_import, day_status, set_status, notify, clear_check):
         run_import.return_value = [SimpleNamespace(rows=8)]
         result = statuses.approve(
             11, [datetime.date(2026, 12, 15)], user_id=9,
@@ -366,7 +369,7 @@ class OplanPublishStatusTests(unittest.TestCase):
         ]
         self.assertEqual(
             statuses_set,
-            [constants.STATUS_CHIEF_APPROVED, constants.STATUS_PUBLISHED],
+            [constants.STATUS_PUBLISHED],
         )
         self.assertEqual(run_import.call_args.kwargs['target_schedule_id'], 33)
 
@@ -383,25 +386,81 @@ class OplanPublishStatusTests(unittest.TestCase):
         )
 
         self.assertEqual(result['status'], 'error')
-        self.assertIn('нет файла', result['message'])
+        self.assertEqual(
+            result['message'],
+            'Не удалось опубликовать день в Oplan.',
+        )
         statuses_set = [
             call.args[2] for call in set_status.call_args_list
         ]
         self.assertEqual(
             statuses_set,
-            [constants.STATUS_CHIEF_APPROVED, constants.STATUS_PUBLISH_ERROR],
+            [constants.STATUS_PUBLISH_ERROR],
         )
         self.assertEqual(
-            set_status.call_args.kwargs['publish_error'], 'нет файла',
+            set_status.call_args.kwargs['publish_error'],
+            'Не удалось опубликовать день в Oplan.',
         )
 
-    @patch('schedule_perspective.statuses.repositories.day_status',
-           return_value=constants.STATUS_CHIEF_APPROVED)
-    def test_finalize_requires_published(self, day_status):
+    @patch('schedule_perspective.statuses.oplan_sync.main_hash',
+           return_value='abc')
+    @patch('schedule_perspective.statuses.repositories.fetch_days')
+    def test_finalize_requires_published(self, fetch_days, main_hash):
+        fetch_days.return_value = {
+            datetime.date(2026, 12, 15): {
+                'status': constants.STATUS_DRAFT,
+            },
+        }
         result = statuses.finalize(
             11, [datetime.date(2026, 12, 15)], user_id=9,
         )
         self.assertEqual(result['status'], 'error')
+
+    @patch('schedule_perspective.statuses._transition')
+    @patch('schedule_perspective.statuses.oplan_sync.main_hash',
+           return_value='abc')
+    @patch('schedule_perspective.statuses.repositories.fetch_days')
+    def test_finalize_requires_main_check(
+            self, fetch_days, main_hash, transition):
+        fetch_days.return_value = {
+            datetime.date(2026, 12, 15): {
+                'status': constants.STATUS_PUBLISHED,
+                'main_checked_at': None,
+                'main_hash': None,
+            },
+        }
+        result = statuses.finalize(
+            11, [datetime.date(2026, 12, 15)], user_id=9,
+        )
+        self.assertEqual(result['status'], 'error')
+        transition.assert_not_called()
+
+    @patch('schedule_perspective.statuses._transition')
+    @patch('schedule_perspective.statuses.oplan_sync.main_hash',
+           return_value='abc')
+    @patch('schedule_perspective.statuses.repositories.fetch_days')
+    def test_finalize_after_main_check(
+            self, fetch_days, main_hash, transition):
+        fetch_days.return_value = {
+            datetime.date(2026, 12, 15): {
+                'status': constants.STATUS_PUBLISHED,
+                'main_checked_at': datetime.datetime.now(),
+                'main_hash': 'abc',
+            },
+        }
+        transition.return_value = {'status': 'success'}
+        result = statuses.finalize(
+            11, [datetime.date(2026, 12, 15)], user_id=9,
+        )
+        self.assertEqual(result['status'], 'success')
+        transition.assert_called_once()
+
+    def test_diff_sequences_ignores_equal_items(self):
+        changes = oplan_sync.diff_sequences([1, 2, 3], [1, 4, 3])
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]['kind'], 'replace')
+        self.assertEqual(changes[0]['perspective'], [2])
+        self.assertEqual(changes[0]['main'], [4])
 
     def test_regions_mask_resolver_uses_main_schedule(self):
         class Cursor:

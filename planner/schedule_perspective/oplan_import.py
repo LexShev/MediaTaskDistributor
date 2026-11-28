@@ -84,11 +84,27 @@ _IDENTITY_SKIP = 189  # timestamp/rowversion
 
 
 class OplanImportError(Exception):
-    """Ошибка импорта, которую нужно показать пользователю."""
+    """Ошибка импорта; полный текст идёт в лог, короткий — в UI."""
+
+    user_message = 'Не удалось опубликовать день в Oplan.'
 
 
 class MissingProgram(OplanImportError):
     """Программа не найдена в Oplan3 или не является фильмом/серией."""
+
+    user_message = 'Материал не найден в Oplan.'
+
+
+class OplanUserNotLinked(OplanImportError):
+    """У редактора нет привязки к Oplan и не настроен сервисный пользователь."""
+
+    user_message = 'Нет доступа к публикации в Oplan. Обратитесь к администратору.'
+
+
+class OplanTargetNotConfigured(OplanImportError):
+    """Для канала не настроено перспективное расписание."""
+
+    user_message = 'Для канала не настроена перспективная сетка Oplan.'
 
 
 @dataclass
@@ -287,6 +303,54 @@ def _find_program(cursor, program_id):
     }
 
 
+def _find_programs(cursor, program_ids):
+    """Один запрос на все программы дня (вместо N+1)."""
+    ids = sorted({int(pid) for pid in program_ids if pid})
+    if not ids:
+        return {}
+    placeholders = ', '.join(['%s'] * len(ids))
+    cursor.execute(
+        f"""
+        SELECT
+            p.program_id,
+            p.name,
+            p.duration,
+            p.program_kind,
+            p.program_type_id,
+            p.SuitableMaterialForScheduleID AS material_id,
+            f.file_name
+        FROM dbo.program AS p
+        OUTER APPLY (
+            SELECT TOP 1 Files.[Name] AS file_name
+            FROM dbo.Clip AS c
+            JOIN dbo.[File] AS Files
+              ON Files.ClipID = c.ClipID
+            WHERE c.MaterialID = p.SuitableMaterialForScheduleID
+              AND c.Deleted = 0
+              AND Files.Deleted = 0
+              AND Files.PhysicallyDeleted = 0
+            ORDER BY Files.FileID DESC
+        ) AS f
+        WHERE p.program_id IN ({placeholders})
+          AND p.deleted = 0
+          AND p.DeletedIncludeParent = 0
+        """,
+        ids,
+    )
+    result = {}
+    for row in cursor.fetchall():
+        result[row[0]] = {
+            'program_id': row[0],
+            'name': row[1],
+            'duration': _as_int(row[2]),
+            'program_kind': row[3],
+            'program_type_id': row[4],
+            'material_id': row[5],
+            'medium_name': _file_name(row[6]),
+        }
+    return result
+
+
 def _build_no_material(slot, start_time, duration, mode):
     root_duration = duration or constants.DEFAULT_DURATION_FRAMES
     if root_duration <= 0:
@@ -321,7 +385,7 @@ def _build_no_material(slot, start_time, duration, mode):
 
 
 def _build_tree(cursor, slot, start_time, no_material_mode,
-                with_segments=False):
+                with_segments=False, programs=None):
     """Разрешить материал и построить корневой слот.
 
     По умолчанию перспективная сетка содержит только корень. Если
@@ -336,7 +400,14 @@ def _build_tree(cursor, slot, start_time, no_material_mode,
             slot, start_time, duration, no_material_mode,
         )
 
-    info = _find_program(cursor, program_id)
+    if programs is not None:
+        info = programs.get(program_id)
+        if info is None:
+            raise MissingProgram(
+                f'Program_id {program_id} не найдена в Oplan3.',
+            )
+    else:
+        info = _find_program(cursor, program_id)
     if info['program_kind'] not in (0, 3):
         raise MissingProgram(
             f'Слот #{slot["position"]} ({slot.get("title")}): program_id '
@@ -391,10 +462,15 @@ def _plan_day(cursor, day_date, slots, no_material_mode, skip_missing,
     trees = []
     warnings = []
     start = 0
+    programs = _find_programs(
+        cursor,
+        [slot.get('oplan_program_id') for slot in slots],
+    )
     for slot in slots:
         try:
             tree = _build_tree(
                 cursor, slot, start, no_material_mode, with_segments,
+                programs=programs,
             )
         except MissingProgram as exc:
             if skip_missing:
@@ -726,8 +802,12 @@ def _write_day(cursor, columns, schedule_id, plan, user_id, regions_mask, force)
         )
 
 
-def resolve_oplan_user(planner_user_id):
-    """Получить Oplan id по id пользователя Planner (`auth_user.id`)."""
+def resolve_oplan_user(planner_user_id, allow_fallback=False):
+    """Получить Oplan id по id пользователя Planner (`auth_user.id`).
+
+    Для редакторов без учётки в Oplan (например, московских) можно
+    использовать сервисного пользователя из settings.OPLAN_PUBLISH_USER_ID.
+    """
     try:
         with connections[PLANNER_DB].cursor() as cursor:
             cursor.execute(
@@ -744,12 +824,19 @@ def resolve_oplan_user(planner_user_id):
         raise OplanImportError(
             f'Не удалось прочитать planner.dbo.oplan_users_list: {exc}',
         ) from exc
-    if not row or row[0] is None:
-        raise OplanImportError(
-            f'Пользователь Planner id={planner_user_id} не привязан к Oplan '
-            'в planner.dbo.oplan_users_list.',
-        )
-    return int(row[0])
+    if row and row[0] is not None:
+        return int(row[0])
+
+    if allow_fallback:
+        from django.conf import settings
+        fallback = int(getattr(settings, 'OPLAN_PUBLISH_USER_ID', 0) or 0)
+        if fallback:
+            return fallback
+
+    raise OplanUserNotLinked(
+        f'Пользователь Planner id={planner_user_id} не привязан к Oplan '
+        'в planner.dbo.oplan_users_list, а OPLAN_PUBLISH_USER_ID не настроен.',
+    )
 
 
 def _db_connection(alias):
@@ -774,7 +861,7 @@ def _group_slots(slots):
 def run_import(channel, start, end, target_schedule_id, user_id,
                db_alias=OPLAN_DB, regions_mask=None, no_material_mode='empty',
                dry_run=False, force=False, skip_missing=False,
-               with_segments=False, dates=None):
+               with_segments=False, dates=None, allow_fallback=False):
     """Выполнить импорт окна. Возвращает список DayPlan.
 
     `user_id` — id пользователя Planner (`auth_user.id`), не Oplan id.
@@ -798,7 +885,9 @@ def run_import(channel, start, end, target_schedule_id, user_id,
             f'а передано {target_schedule_id}.',
         )
 
-    oplan_user_id = resolve_oplan_user(user_id)
+    oplan_user_id = resolve_oplan_user(
+        user_id, allow_fallback=allow_fallback,
+    )
     slots = repositories.fetch_window(channel, start, end)
     by_day = _group_slots(slots)
     connection = _db_connection(db_alias)

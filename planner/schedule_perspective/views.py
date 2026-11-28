@@ -15,7 +15,8 @@ from main.permission_pannel import ask_db_permissions
 from main.settings.main_settings import get_main_settings
 
 from schedule_perspective import (
-    catalog, cinemaatlas, constants, export, metadata, repositories, roles, statuses,
+    catalog, cinemaatlas, constants, export, metadata, oplan_sync,
+    repositories, roles, statuses,
 )
 
 
@@ -61,6 +62,7 @@ def schedule_perspective(request):
         'default_days': _get_days(request),
         'allowed_days': constants.ALLOWED_WINDOW_DAYS,
         'can_edit': roles.can_edit(request.user),
+        'can_ready': roles.can_ready(request.user),
         'can_finalize': roles.can_finalize(request.user),
         'publish_target': constants.PUBLISH_CHANNELS.get(
             _get_channel(request), {}).get('publish_schedule_id'),
@@ -119,6 +121,10 @@ def api_window(request):
                 info['published_at'].isoformat()
                 if info.get('published_at') else None
             ),
+            'main_checked_at': (
+                info['main_checked_at'].isoformat()
+                if info.get('main_checked_at') else None
+            ),
             'slots': day_slots,
             'total_frames': total_frames,
             'total_hours': round(total_frames / constants.FPS / 3600, 2),
@@ -135,10 +141,80 @@ def api_window(request):
         'publish_schedule_id': publish.get('publish_schedule_id'),
         'publish_schedule_name': 'Перспектива',
         'can_edit': roles.can_edit(request.user),
+        'can_ready': roles.can_ready(request.user),
+        'can_finalize': roles.can_finalize(request.user),
         'fps': constants.FPS,
         'default_duration_frames': constants.DEFAULT_DURATION_FRAMES,
         'day_list': day_list,
     })
+
+
+@ajax_login_required
+def api_day_main(request):
+    if not roles.can_finalize(request.user):
+        return JsonResponse(
+            {'status': 'error', 'message': 'Нет доступа к основной версии'},
+            status=403,
+        )
+    channel = _get_channel(request)
+    try:
+        day = date.fromisoformat(request.GET.get('day') or '')
+    except ValueError:
+        return JsonResponse(
+            {'status': 'error', 'message': 'Некорректная дата'}, status=400,
+        )
+    try:
+        data = oplan_sync.read_main_day(channel, day)
+    except Exception as error:
+        print('schedule_perspective main day error:', error)
+        return JsonResponse(
+            {'status': 'error', 'message': 'Oplan временно недоступен'},
+            status=503,
+        )
+    repositories.set_main_check(channel, [day], data['hash'])
+    total_frames = sum(
+        slot['duration_frames'] for slot in data['slots']
+    )
+    return JsonResponse({
+        'status': 'success',
+        'channel': channel,
+        'date': day.isoformat(),
+        'source': 'main',
+        'slots': data['slots'],
+        'total_frames': total_frames,
+        'total_hours': round(total_frames / constants.FPS / 3600, 2),
+        'main_hash': data['hash'],
+    })
+
+
+@ajax_login_required
+def api_day_diff(request):
+    # Сравнение с основной сеткой доступно только тем, кто её видит.
+    if not roles.can_finalize(request.user):
+        return JsonResponse(
+            {'status': 'error', 'message': 'Нет доступа к основной версии'},
+            status=403,
+        )
+    channel = _get_channel(request)
+    try:
+        day = date.fromisoformat(request.GET.get('day') or '')
+    except ValueError:
+        return JsonResponse(
+            {'status': 'error', 'message': 'Некорректная дата'}, status=400,
+        )
+    try:
+        diff = oplan_sync.day_diff(channel, day)
+    except Exception as error:
+        print('schedule_perspective day diff error:', error)
+        return JsonResponse(
+            {'status': 'error', 'message': 'Oplan временно недоступен'},
+            status=503,
+        )
+    if diff is None:
+        return JsonResponse(
+            {'status': 'error', 'message': 'Канал не настроен'}, status=400,
+        )
+    return JsonResponse({'status': 'success', **diff})
 
 
 # --- Поиск --------------------------------------------------------------------
@@ -385,6 +461,11 @@ def api_day_status(request, action):
         dates = _dates(payload)
     except (KeyError, TypeError, ValueError):
         return JsonResponse({'status': 'error', 'message': 'Некорректные параметры'}, status=400)
+    if action == 'approve' and not roles.can_ready(request.user):
+        return JsonResponse(
+            {'status': 'error', 'message': 'Готовность доступна московскому редактору'},
+            status=403,
+        )
     if action == 'finalize' and not roles.can_finalize(request.user):
         return JsonResponse(
             {'status': 'error', 'message': 'Финал доступен только главному редактору'},
@@ -398,7 +479,16 @@ def api_day_status(request, action):
     handler = handlers.get(action)
     if handler is None:
         return JsonResponse({'status': 'error', 'message': 'Неизвестное действие'}, status=400)
-    result = handler(channel, dates, request.user.id)
+    if action == 'approve':
+        result = handler(
+            channel, dates, request.user.id,
+            allow_fallback=(
+                roles.can_ready(request.user)
+                or roles.can_finalize(request.user)
+            ),
+        )
+    else:
+        result = handler(channel, dates, request.user.id)
     return JsonResponse(result, status=200 if result.get('status') == 'success' else 400)
 
 

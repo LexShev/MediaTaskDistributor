@@ -204,6 +204,9 @@ TEMPLATES = [
 # https://docs.djangoproject.com/en/5.1/ref/settings/#databases
 
 OPLAN_DB = 'oplan3'
+# Oplan-пользователь, от имени которого публикуются редакторы без учётки в Oplan
+# (например, московские редакторы, созданные только в Planner).
+OPLAN_PUBLISH_USER_ID = int(os.getenv('OPLAN_PUBLISH_USER_ID') or '45')
 OPLAN_USER = os.getenv('DB_MSSQL_USER')
 OPLAN_PASSWORD = os.getenv('DB_MSSQL_PASSWORD')
 OPLAN_HOST = os.getenv('DB_MSSQL_HOST')

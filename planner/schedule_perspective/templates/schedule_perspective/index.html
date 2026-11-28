@@ -8,6 +8,7 @@
 
 <div id="schedule-perspective"
      data-window-url="{% url 'schedule_perspective_window' %}"
+     data-main-url="{% url 'schedule_perspective_day_main' %}"
      data-search-url="{% url 'schedule_perspective_search' %}"
      data-structure-url="{% url 'schedule_perspective_series_structure' 0 %}"
      data-film-info-url="{% url 'schedule_perspective_film_info' %}"
@@ -19,6 +20,8 @@
      data-export-url="{% url 'schedule_perspective_export' %}"
      data-day-status-url="{% url 'schedule_perspective_day_status' 'approve' %}"
      data-can-edit="{{ can_edit|yesno:'1,0' }}"
+     data-can-ready="{{ can_ready|yesno:'1,0' }}"
+     data-can-finalize="{{ can_finalize|yesno:'1,0' }}"
      data-default-channel="{{ default_channel }}"
      data-publish-target="{{ publish_target|default:'' }}"
      data-default-start="{{ default_start }}"
@@ -110,13 +113,6 @@
     </div>
 
     <div class="d-flex gap-2">
-      <button class="btn btn-sm btn-outline-success" id="sp-approve"
-              {% if not can_edit %}disabled{% endif %}
-              title="Готово: записать дни в перспективную сетку Oplan">Готово</button>
-      <button class="btn btn-sm btn-outline-warning" id="sp-finalize"
-              {% if not can_finalize %}disabled{% endif %}
-              title="Финал: подтвердить, что сетка скопирована в основную Oplan">Финал</button>
-      <button class="btn btn-sm btn-outline-danger" id="sp-reopen" {% if not can_edit %}disabled{% endif %}>Переоткрыть</button>
       <button class="btn btn-outline-success sp-export-btn" id="sp-export" title="Экспорт в Excel">
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
             <path d="M0 0h256v256H0z" fill="none" />

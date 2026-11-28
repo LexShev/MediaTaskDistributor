@@ -1,20 +1,34 @@
 """Конечный автомат статусов дня, публикация и уведомления.
 
-draft -> chief_approved (Ready) -> published -> final_approved;
+draft/publish_error --Ready--> published --> final_approved;
 переоткрытие любого -> draft. При ошибке записи в Oplan день получает
 publish_error; повторный Ready пытается опубликовать снова.
 """
 
+import logging
+
 from django.contrib.auth.models import User
 
 from notifications.notification_services import create_notification
-from schedule_perspective import constants, oplan_import, repositories
+from schedule_perspective import (
+    constants, oplan_import, oplan_sync, repositories,
+)
 
-# Получатели уведомлений (id пользователей). Пока только админ.
+logger = logging.getLogger(__name__)
+
+# Получатели уведомлений по группам Django.
+# Имена групп важнее id: в текущей БД senior_editor имеет id 9,
+# но id может отличаться на другом стенде.
+NOTIFY_GROUPS = {
+    constants.STATUS_PUBLISHED: ('editors', 'chief_editor'),
+    constants.STATUS_PUBLISH_ERROR: ('chief_editor', 'admin'),
+    constants.STATUS_FINAL_APPROVED: ('senior_editor',),
+    constants.STATUS_DRAFT: ('editors', 'chief_editor'),
+}
+# Аварийный fallback, если группы не настроены.
 NOTIFY_RECIPIENT_IDS = (1, 28)
 
 _STATUS_LABELS = {
-    constants.STATUS_CHIEF_APPROVED: 'готов к публикации',
     constants.STATUS_PUBLISHED: 'опубликован в Oplan',
     constants.STATUS_PUBLISH_ERROR: 'ошибка публикации',
     constants.STATUS_FINAL_APPROVED: 'финализирован',
@@ -22,7 +36,6 @@ _STATUS_LABELS = {
 }
 
 _STATUS_TYPES = {
-    constants.STATUS_CHIEF_APPROVED: 'info',
     constants.STATUS_PUBLISHED: 'success',
     constants.STATUS_PUBLISH_ERROR: 'error',
     constants.STATUS_FINAL_APPROVED: 'success',
@@ -30,7 +43,7 @@ _STATUS_TYPES = {
 }
 
 
-def approve(schedule_id, dates, user_id):
+def approve(schedule_id, dates, user_id, allow_fallback=False):
     """draft -> Ready -> публикация в «Перспективу» -> published/error."""
     if not dates:
         return {'status': 'error', 'message': 'Не выбран период'}
@@ -53,13 +66,6 @@ def approve(schedule_id, dates, user_id):
             'message': 'День уже финализирован. Сначала переоткройте его.',
         }
 
-    repositories.set_status(
-        schedule_id, dates, constants.STATUS_CHIEF_APPROVED, user_id,
-    )
-    _notify_status_change(
-        schedule_id, dates, constants.STATUS_CHIEF_APPROVED, user_id,
-    )
-
     try:
         plans = oplan_import.run_import(
             channel=schedule_id,
@@ -73,9 +79,17 @@ def approve(schedule_id, dates, user_id):
             force=False,
             skip_missing=False,
             dates=dates,
+            allow_fallback=allow_fallback,
         )
-    except oplan_import.OplanImportError as error:
-        message = str(error)
+    except Exception as error:
+        logger.exception(
+            'Oplan publish failed: channel=%s dates=%s user=%s',
+            schedule_id, dates, user_id,
+        )
+        message = getattr(
+            error, 'user_message',
+            'Не удалось опубликовать день в Oplan.',
+        )
         repositories.set_status(
             schedule_id, dates, constants.STATUS_PUBLISH_ERROR, user_id,
             publish_error=message,
@@ -85,12 +99,13 @@ def approve(schedule_id, dates, user_id):
         )
         return {
             'status': 'error',
-            'message': f'Публикация в Oplan не удалась: {message}',
+            'message': message,
         }
 
     repositories.set_status(
         schedule_id, dates, constants.STATUS_PUBLISHED, user_id,
     )
+    repositories.clear_main_check(schedule_id, dates)
     _notify_status_change(
         schedule_id, dates, constants.STATUS_PUBLISHED, user_id,
     )
@@ -104,19 +119,51 @@ def approve(schedule_id, dates, user_id):
 
 
 def finalize(schedule_id, dates, user_id):
-    """published -> final_approved."""
+    """published + актуальная проверка main -> final_approved."""
     if not dates:
         return {'status': 'error', 'message': 'Не выбран период'}
 
-    current = {
-        repositories.day_status(schedule_id, day_date)
-        for day_date in dates
-    }
-    if not current.issubset({constants.STATUS_PUBLISHED}):
+    days = repositories.fetch_days(schedule_id, min(dates), max(dates))
+    for day_date in dates:
+        info = days.get(day_date, {})
+        status = info.get('status', constants.STATUS_DRAFT)
+        if status != constants.STATUS_PUBLISHED:
+            return {
+                'status': 'error',
+                'message': 'Финализировать можно только опубликованные дни.',
+            }
+
+    try:
+        current_main = {
+            day_date: oplan_sync.main_hash(schedule_id, day_date)
+            for day_date in dates
+        }
+    except Exception:
+        logger.exception(
+            'Oplan main check failed before finalize: channel=%s dates=%s',
+            schedule_id, dates,
+        )
         return {
             'status': 'error',
-            'message': 'Финализировать можно только опубликованные дни.',
+            'message': 'Не удалось проверить основную сетку Oplan. '
+                       'Повторите позже.',
         }
+
+    for day_date in dates:
+        info = days.get(day_date, {})
+        if not info.get('main_checked_at'):
+            return {
+                'status': 'error',
+                'message': 'Сначала откройте версию основной сетки (О) '
+                           'и сравните её с Перспективой.',
+            }
+        if current_main[day_date] != info.get('main_hash'):
+            return {
+                'status': 'error',
+                'message': 'Основная сетка изменилась после проверки. '
+                           'Обновите сравнение и повторите финал.',
+            }
+
     return _transition(
         schedule_id, dates, constants.STATUS_FINAL_APPROVED, user_id,
     )
@@ -124,7 +171,12 @@ def finalize(schedule_id, dates, user_id):
 
 def reopen(schedule_id, dates, user_id):
     """любой -> draft."""
-    return _transition(schedule_id, dates, constants.STATUS_DRAFT, user_id)
+    result = _transition(
+        schedule_id, dates, constants.STATUS_DRAFT, user_id,
+    )
+    if result.get('status') == 'success':
+        repositories.clear_main_check(schedule_id, dates)
+    return result
 
 
 def _transition(schedule_id, dates, status, user_id):
@@ -152,10 +204,18 @@ def _notify_status_change(schedule_id, dates, status, user_id):
     channel = constants.CHANNELS.get(schedule_id, str(schedule_id))
     sender = User.objects.filter(id=user_id).first()
     label = _STATUS_LABELS.get(status, status)
+    groups = NOTIFY_GROUPS.get(status, ())
+    recipients = list(
+        User.objects.filter(
+            is_active=True, groups__name__in=groups,
+        ).values_list('id', flat=True).distinct()
+    )
+    if not recipients:
+        recipients = list(NOTIFY_RECIPIENT_IDS)
     try:
         create_notification(
             sender=sender,
-            recipients=list(NOTIFY_RECIPIENT_IDS),
+            recipients=recipients,
             message=f'Сетка «{channel}»: {_format_period(dates)} — статус {label}',
             comment=f'Статус изменил: {sender.username if sender else user_id}',
             notification_type=_STATUS_TYPES.get(status, 'info'),

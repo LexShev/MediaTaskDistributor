@@ -5,6 +5,8 @@ from . import views
 urlpatterns = [
     path('', views.schedule_perspective, name='schedule_perspective'),
     path('window/', views.api_window, name='schedule_perspective_window'),
+    path('day/main/', views.api_day_main, name='schedule_perspective_day_main'),
+    path('day/diff/', views.api_day_diff, name='schedule_perspective_day_diff'),
     path('export/', views.schedule_perspective_export, name='schedule_perspective_export'),
     path('search/', views.api_search, name='schedule_perspective_search'),
     path('series/<int:kinopoisk_id>/structure/',

@@ -108,13 +108,11 @@ SEASON_KIND = 4    # родитель сезона
 
 # --- Статусы дня ------------------------------------------------------------
 STATUS_DRAFT = 'draft'
-STATUS_CHIEF_APPROVED = 'chief_approved'  # Ready: можно публиковать
 STATUS_PUBLISHED = 'published'            # записано в «Перспективу» Oplan
 STATUS_PUBLISH_ERROR = 'publish_error'    # публикация не удалась
 STATUS_FINAL_APPROVED = 'final_approved'
 STATUSES = (
     STATUS_DRAFT,
-    STATUS_CHIEF_APPROVED,
     STATUS_PUBLISHED,
     STATUS_PUBLISH_ERROR,
     STATUS_FINAL_APPROVED,

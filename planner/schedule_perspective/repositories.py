@@ -70,6 +70,8 @@ def fetch_days(schedule_id, start, end):
             'approved_at': day.approved_at,
             'published_at': day.published_at,
             'publish_error': day.publish_error,
+            'main_hash': day.main_hash,
+            'main_checked_at': day.main_checked_at,
             'final_by': day.final_by,
             'final_at': day.final_at,
         }
@@ -84,11 +86,9 @@ def set_status(schedule_id, dates, status, user_id, publish_error=None):
     """
     now = timezone.now()
     values = {'status': status, 'updated_at': now}
-    if status == constants.STATUS_CHIEF_APPROVED:
+    if status == constants.STATUS_PUBLISHED:
         values.update(approved_by=user_id, approved_at=now,
-                      publish_error=None)
-    elif status == constants.STATUS_PUBLISHED:
-        values.update(published_at=now, publish_error=None)
+                      published_at=now, publish_error=None)
     elif status == constants.STATUS_PUBLISH_ERROR:
         values.update(published_at=None, publish_error=publish_error)
     elif status == constants.STATUS_FINAL_APPROVED:
@@ -109,6 +109,41 @@ def set_status(schedule_id, dates, status, user_id, publish_error=None):
             day.save(update_fields=fields)
             updated += 1
     return updated
+
+
+def set_main_check(schedule_id, dates, main_hash, checked_at=None):
+    """Запомнить версию main, которую старший видел при сравнении."""
+    if not dates:
+        return 0
+    updated_at = timezone.now()
+    updated = 0
+    with transaction.atomic():
+        for day_date in dates:
+            day, _ = PerspectiveDay.objects.get_or_create(
+                schedule_id=schedule_id, day_date=day_date,
+                defaults={'status': constants.STATUS_DRAFT},
+            )
+            day.main_hash = main_hash
+            if checked_at is not None:
+                day.main_checked_at = checked_at
+            elif main_hash is not None:
+                day.main_checked_at = updated_at
+            else:
+                day.main_checked_at = None
+            day.updated_at = updated_at
+            day.save(update_fields=[
+                'main_hash', 'main_checked_at', 'updated_at',
+            ])
+            updated += 1
+    return updated
+
+
+def clear_main_check(schedule_id, dates):
+    if not dates:
+        return 0
+    return set_main_check(
+        schedule_id, dates, main_hash=None, checked_at=None,
+    )
 
 
 # --- Позиции ----------------------------------------------------------------
