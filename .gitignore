@@ -35,6 +35,16 @@ backup-*
 docker/s33/ssl/*.pem
 docker/s33/ssl/*.crt
 docker/s33/ssl/*.key
+docker/internal/ssl/
+docker/external/ssl/
+*.pem
+*.key
+*.crt
+
+# Internal working documents and vendor configs (never commit)
+/work_docs/
+/oplan_config/
+/docker/streaming/*.csv
 
 # Personal notes (keep only the root README)
 *.md
