@@ -32,6 +32,27 @@
       </div>
     </div>
 
+    <div class="modal fade" id="clearCompletedModal" tabindex="-1" aria-hidden="true">
+      <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content">
+          <div class="modal-header">
+            <h5 class="modal-title">Очистить выполненные задачи?</h5>
+            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+          </div>
+          <div class="modal-body">
+            <p class="mb-2">Список «<span id="clearCompletedListName"></span>» будет очищен от выполненных задач.</p>
+            <p class="mb-2">Количество задач: <b><span id="clearCompletedCount">0</span></b></p>
+            <p class="mb-2">Общий хронометраж: <b><span id="clearCompletedDuration">00:00:00</span></b></p>
+            <p class="text-secondary mb-0 small">Задачи останутся в системе. Только выполненные карточки скроются.</p>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Отмена</button>
+            <button type="button" class="btn btn-danger" id="clearCompletedConfirm" onclick="ConfirmClearCompleted()">Очистить</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
       <div class="row pe-2">
       <div class="col-3">
         <div class="d-flex justify-content-end sticky-top bg-body mb-3 pb-2">

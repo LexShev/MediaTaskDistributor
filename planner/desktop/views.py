@@ -8,7 +8,7 @@ from django.db import transaction
 from django.http import JsonResponse
 from django.shortcuts import render
 
-from desktop.desktop_list import task_info, cards_container
+from desktop.desktop_list import task_info, cards_container, completed_tasks_in_container
 from desktop.forms import DeskTopFilter
 from desktop.models import ModelDeskTopFilter, ModelCardsContainer, ModelListNames
 from main.permission_pannel import ask_db_permissions
@@ -95,6 +95,7 @@ def read_cards_list(i, worker_id):
 def read_program_list(worker_id, i, order):
     return [ModelCardsContainer(container=i, owner=worker_id, order=num, program_id=program_id) for num, program_id in enumerate(order)]
 
+@login_required()
 def update_order(request):
     worker_id = request.user.id
     try:
@@ -118,6 +119,50 @@ def update_order(request):
         print(e)
         return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
 
+@login_required()
+def clear_completed(request):
+    if request.method != 'POST' or request.headers.get('X-Requested-With') != 'XMLHttpRequest':
+        return JsonResponse({'status': 'error', 'message': 'Invalid request'}, status=400)
+
+    worker_id = request.user.id
+    try:
+        if not ask_db_permissions(worker_id).get('desktop'):
+            return JsonResponse({'status': 'error', 'message': 'Нет доступа'}, status=403)
+
+        data = json.loads(request.body or '{}')
+        list_id = int(data.get('list_id', 0))
+        if list_id not in (1, 2, 3, 4):
+            return JsonResponse({'status': 'error', 'message': 'Некорректный список'}, status=400)
+
+        # В БД контейнеры нумеруются с 0, а в интерфейсе — с 1
+        container = list_id - 1
+        completed_tasks = completed_tasks_in_container(worker_id, container)
+        program_ids = [row[0] for row in completed_tasks]
+        total_duration = sum(row[1] or 0 for row in completed_tasks)
+
+        if program_ids:
+            with transaction.atomic():
+                ModelCardsContainer.objects.filter(
+                    owner=worker_id, container=container, program_id__in=program_ids
+                ).delete()
+                # Убираем пропуски в порядке оставшихся карточек
+                remaining_cards = list(ModelCardsContainer.objects.filter(
+                    owner=worker_id, container=container).order_by('order'))
+                for index, card in enumerate(remaining_cards):
+                    card.order = index
+                ModelCardsContainer.objects.bulk_update(remaining_cards, ['order'])
+
+        return JsonResponse({
+            'status': 'success',
+            'removed': len(program_ids),
+            'duration': total_duration,
+            'program_ids': program_ids,
+        })
+    except Exception as e:
+        print(e)
+        return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
+
+@login_required()
 def update_marker_name(request):
     worker_id = request.user.id
     try:

@@ -56,6 +56,22 @@ def task_info(worker_id, schedules, material_type, task_status, work_dates, excl
                 material_dict['Adult_Name'] = parent_adult_name(material_dict.get('Progs_parent_id'))
     return material_list
 
+COMPLETED_TASK_STATUSES = ('ready', 'otk', 'final')
+
+def completed_tasks_in_container(worker_id, container):
+    with connections[PLANNER_DB].cursor() as cursor:
+        query = f'''
+        SELECT Task.[program_id], Task.[duration]
+        FROM [{PLANNER_DB}].[dbo].[task_list] AS Task
+        JOIN [{PLANNER_DB}].[dbo].[desktop_modelcardscontainer] AS Cont
+            ON Task.[program_id] = Cont.[program_id]
+            AND Cont.[owner] = {worker_id}
+            AND Cont.[container] = {container}
+        WHERE Task.[task_status] IN {check_tuple(COMPLETED_TASK_STATUSES)};
+        '''
+        cursor.execute(query)
+        return cursor.fetchall()
+
 def cards_container(worker_id, program_list):
     if not program_list:
         return []
@@ -86,6 +102,7 @@ def cards_container(worker_id, program_list):
             ON Clips.[ClipID] = Files.[ClipID]
             AND Files.[Deleted] = 0
             AND Files.[PhysicallyDeleted] = 0
+            AND Files.[FileContainerFormatID] != 14
         WHERE Progs.[deleted] = 0
         AND Progs.[DeletedIncludeParent] = 0
         AND Task.[program_id] IN {check_tuple(program_list)}

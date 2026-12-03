@@ -1,5 +1,8 @@
+{% load custom_filters %}
+
 <div class="card p-0" style="border-color: {{ material.color }}; {% if material.Task_task_status|desktop_visibility %}opacity: 0.5;{% endif %}"
-     data-program-id="{{ material.Task_program_id }}" data-duration="{{ material.Task_duration }}">
+     data-program-id="{{ material.Task_program_id }}" data-duration="{{ material.Task_duration }}"
+     data-task-status="{{ material.Task_task_status }}">
   <div class="d-flex align-items-center card-header p-2">
     <h6 class="material_name m-0"><a href="{% url 'home' %}{{ material.Task_program_id }}" class="material_link link-body-emphasis link-offset-3-hover link-underline link-underline-opacity-0 link-underline-opacity-75-hover">
       {{ material.Progs_name }}{% if material.Progs_production_year %} ({{ material.Progs_production_year }}){% endif %}</a>

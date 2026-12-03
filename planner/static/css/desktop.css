@@ -56,6 +56,19 @@
 .cards_container #dur_head {
     display: none;
 }
+
+.clear-completed-btn {
+  box-shadow: none;
+}
+
+.clear-completed-btn:hover:not(:disabled) {
+  opacity: 0.7;
+}
+
+.clear-completed-btn:disabled {
+  opacity: 0.4;
+}
+
 #markerName_1 {
   background-color: var(--bs-info-bg-subtle);
   color: var(--bs-info-text);
